@@ -6,6 +6,7 @@ piped to ffmpeg together with a generated ambient soundtrack.
 Usage: python3 make_video.py            -> villa_tour.mp4 (1920x1080, 30 fps, 120 s)
 """
 import math
+import multiprocessing as mp
 import os
 import subprocess
 import wave
@@ -180,6 +181,41 @@ def make_soundtrack(seconds, path, sr=44100):
         w.writeframes(pcm.tobytes())
 
 
+G = {}
+
+
+def render_frame(fi):
+    bases, starts, texts, vig = G['bases'], G['starts'], G['texts'], G['vig']
+    t = fi / FPS
+    frame = None
+    for i, (name, dur, a, b, _, _) in enumerate(SHOTS):
+        lt = t - starts[i]
+        if lt < 0 or lt > dur:
+            continue
+        p = ease(lt / dur) * 0.85 + (lt / dur) * 0.15  # never fully stops moving
+        cam = [a[j] + (b[j] - a[j]) * p for j in range(4)]
+        img = np.asarray(render_view(bases[name], *cam)).astype(np.float32) / 255.0
+        # captions: fade in at 1.2s, out 1.8s before the cut
+        ta = min(max((lt - 1.2) / 0.9, 0), 1) * min(max((dur - XFADE - 0.3 - lt) / 0.9, 0), 1)
+        if i == len(SHOTS) - 1:
+            ta = min(max((lt - 2.5) / 1.2, 0), 1) * min(max((dur - lt) / 1.5, 0), 1)
+        img = img * vig
+        if ta > 0:
+            rgb, al = texts[i]
+            al = al * ta
+            img = img * (1 - al) + rgb * al
+        # cross-dissolve weight
+        w_in = min(lt / XFADE, 1.0) if i > 0 else 1.0
+        if frame is None:
+            frame = img
+        else:
+            frame = frame * (1 - w_in) + img * w_in
+    frame = grade(frame)
+    fade = min(t / 2.0, 1.0) * min((TOTAL - t) / 2.5, 1.0)  # from/to black
+    frame = frame * max(fade, 0.0)
+    return (frame * 255 + 0.5).astype(np.uint8).tobytes()
+
+
 def main():
     make_soundtrack(TOTAL, AUDIO)
     bases = {}
@@ -192,46 +228,23 @@ def main():
     texts = [text_layer(s[4], s[5]) for s in SHOTS]
     vig = vignette()
 
+    global G
+    G = dict(bases=bases, starts=starts, texts=texts, vig=vig)
     ff = subprocess.Popen([
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
         "-i", AUDIO,
-        "-c:v", "libx264", "-preset", "slow", "-crf", "19", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", OUT,
     ], stdin=subprocess.PIPE)
 
     nframes = int(round(TOTAL * FPS))
-    for fi in range(nframes):
-        t = fi / FPS
-        frame = None
-        for i, (name, dur, a, b, _, _) in enumerate(SHOTS):
-            lt = t - starts[i]
-            if lt < 0 or lt > dur:
-                continue
-            p = ease(lt / dur) * 0.85 + (lt / dur) * 0.15  # never fully stops moving
-            cam = [a[j] + (b[j] - a[j]) * p for j in range(4)]
-            img = np.asarray(render_view(bases[name], *cam)).astype(np.float32) / 255.0
-            # captions: fade in at 1.2s, out 1.8s before the cut
-            ta = min(max((lt - 1.2) / 0.9, 0), 1) * min(max((dur - XFADE - 0.3 - lt) / 0.9, 0), 1)
-            if i == len(SHOTS) - 1:
-                ta = min(max((lt - 2.5) / 1.2, 0), 1) * min(max((dur - lt) / 1.5, 0), 1)
-            img = img * vig
-            if ta > 0:
-                rgb, al = texts[i]
-                al = al * ta
-                img = img * (1 - al) + rgb * al
-            # cross-dissolve weight
-            w_in = min(lt / XFADE, 1.0) if i > 0 else 1.0
-            if frame is None:
-                frame = img
-            else:
-                frame = frame * (1 - w_in) + img * w_in
-        frame = grade(frame)
-        fade = min(t / 2.0, 1.0) * min((TOTAL - t) / 2.5, 1.0)  # from/to black
-        frame = frame * max(fade, 0.0)
-        ff.stdin.write((frame * 255 + 0.5).astype(np.uint8).tobytes())
-        if fi % 300 == 0:
-            print(f"frame {fi}/{nframes}", flush=True)
+    ctx = mp.get_context("fork")  # workers inherit G (photos, captions, vignette)
+    with ctx.Pool(os.cpu_count()) as pool:
+        for fi, data in enumerate(pool.imap(render_frame, range(nframes), chunksize=8)):
+            ff.stdin.write(data)
+            if fi % 300 == 0:
+                print(f"frame {fi}/{nframes}", flush=True)
     ff.stdin.close()
     ff.wait()
     os.remove(AUDIO)
